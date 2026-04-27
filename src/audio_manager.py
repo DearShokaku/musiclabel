@@ -480,6 +480,171 @@ class DirectoryScannerThread(QThread):
         return self._found_files
 
 
+class ImportWorkerSignals(QObject):
+    started = pyqtSignal(str)
+    scanning = pyqtSignal(str)
+    preparing = pyqtSignal(str)
+    loading = pyqtSignal(int, int, str)
+    finished = pyqtSignal(int, int, list)
+    skipped = pyqtSignal(int, str)
+    error = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+
+class ImportWorkerThread(QThread):
+    STAGE_SCANNING = 0
+    STAGE_FILTERING = 1
+    STAGE_DEDUP = 2
+    STAGE_LOADING = 3
+    
+    def __init__(self, input_paths, existing_file_paths=None, recursive=True, load_cover_lazy=True):
+        super().__init__()
+        self.input_paths = input_paths
+        self.existing_file_paths = set(existing_file_paths) if existing_file_paths else set()
+        self.recursive = recursive
+        self.load_cover_lazy = load_cover_lazy
+        self.signals = ImportWorkerSignals()
+        self._is_cancelled = False
+        self._loaded_files = []
+        self._skipped_count = 0
+        self._failed_count = 0
+    
+    def run(self):
+        total = len(self.input_paths)
+        self.signals.started.emit(f'准备处理 {total} 个路径...')
+        
+        try:
+            self.signals.scanning.emit('正在扫描文件...')
+            all_files = self._scan_all_paths()
+            
+            if self._is_cancelled:
+                self.signals.cancelled.emit()
+                return
+            
+            if not all_files:
+                self.signals.finished.emit(0, 0, [])
+                return
+            
+            self.signals.preparing.emit('正在过滤和去重...')
+            valid_files = self._filter_and_dedup(all_files)
+            
+            if self._is_cancelled:
+                self.signals.cancelled.emit()
+                return
+            
+            if not valid_files:
+                if self._skipped_count > 0:
+                    self.signals.skipped.emit(self._skipped_count, '所有文件已在列表中')
+                self.signals.finished.emit(0, 0, [])
+                return
+            
+            self._loaded_files = []
+            self._failed_count = 0
+            total_to_load = len(valid_files)
+            
+            for i, file_path in enumerate(valid_files):
+                if self._is_cancelled:
+                    self.signals.cancelled.emit()
+                    return
+                
+                try:
+                    file_name = os.path.basename(file_path)
+                    self.signals.loading.emit(i + 1, total_to_load, file_name)
+                    
+                    audio_file = AudioFile(file_path, load_cover_lazy=self.load_cover_lazy)
+                    self._loaded_files.append(audio_file)
+                    
+                    self.msleep(1)
+                except Exception as e:
+                    print(f"加载文件失败 {file_path}: {e}")
+                    self._failed_count += 1
+            
+            success_count = len(self._loaded_files)
+            self.signals.finished.emit(success_count, self._failed_count, self._loaded_files)
+            
+        except Exception as e:
+            self.signals.error.emit(str(e))
+    
+    def _scan_all_paths(self):
+        all_files = []
+        
+        for path in self.input_paths:
+            if self._is_cancelled:
+                return []
+            
+            self.signals.scanning.emit(f'处理: {os.path.basename(path)}')
+            
+            path_obj = Path(path)
+            if not path_obj.exists():
+                continue
+            
+            if path_obj.is_file():
+                if is_supported_audio(path_obj):
+                    all_files.append(str(path_obj))
+            elif path_obj.is_dir():
+                files = self._scan_directory(path_obj)
+                all_files.extend(files)
+        
+        return all_files
+    
+    def _scan_directory(self, directory):
+        found_files = []
+        
+        if self.recursive:
+            for root, dirs, files in os.walk(directory):
+                if self._is_cancelled:
+                    return []
+                
+                self.signals.scanning.emit(f'扫描: {root}')
+                
+                for file in files:
+                    if is_supported_audio(file):
+                        full_path = os.path.join(root, file)
+                        found_files.append(full_path)
+        else:
+            self.signals.scanning.emit(f'扫描: {directory}')
+            for entry in os.scandir(directory):
+                if self._is_cancelled:
+                    return []
+                
+                if entry.is_file() and is_supported_audio(entry.name):
+                    found_files.append(entry.path)
+        
+        return found_files
+    
+    def _filter_and_dedup(self, files):
+        valid_files = []
+        seen = set()
+        
+        for file_path in files:
+            if self._is_cancelled:
+                return []
+            
+            if file_path in seen:
+                continue
+            seen.add(file_path)
+            
+            if file_path in self.existing_file_paths:
+                self._skipped_count += 1
+                continue
+            
+            valid_files.append(file_path)
+        
+        return valid_files
+    
+    def cancel(self):
+        self._is_cancelled = True
+    
+    def get_loaded_files(self):
+        return self._loaded_files
+    
+    def get_skipped_count(self):
+        return self._skipped_count
+    
+    def get_failed_count(self):
+        return self._failed_count
+
+
 class AudioManager:
     def __init__(self):
         self.files = []
