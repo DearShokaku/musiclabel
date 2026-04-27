@@ -191,6 +191,10 @@ class MainWindow(QMainWindow):
         self.tag_editor_widget.batch_cover_btn.clicked.connect(self.on_batch_cover)
     
     def on_files_dropped(self, file_paths):
+        if self.file_list_widget.is_loading():
+            QMessageBox.information(self, '提示', '正在加载中，请稍候...')
+            return
+        
         import os
         from pathlib import Path
         
@@ -201,12 +205,11 @@ class MainWindow(QMainWindow):
                 valid_paths.append(str(p))
         
         if valid_paths:
-            added = self.file_list_widget.add_files(valid_paths)
+            self.file_list_widget.add_files(valid_paths)
             self.update_status()
-            if added > 0:
-                QMessageBox.information(self, '完成', f'成功添加 {added} 个文件')
     
     def on_selection_changed(self, selected_rows):
+        old_selection = self._current_selection
         self._current_selection = selected_rows
         
         if len(selected_rows) == 1:
@@ -217,6 +220,9 @@ class MainWindow(QMainWindow):
             self.tag_editor_widget.cover_label.setText(f'已选择 {len(selected_rows)} 个文件\n使用批量操作功能')
         else:
             self.tag_editor_widget.clear_ui()
+        
+        if hasattr(self.audio_manager, 'release_unused_covers'):
+            self.audio_manager.release_unused_covers(selected_rows)
         
         self.update_status()
     

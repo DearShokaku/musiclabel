@@ -2,6 +2,7 @@ import os
 import io
 from pathlib import Path
 from PyQt5.QtGui import QPixmap, QImage
+from PyQt5.QtCore import QThread, pyqtSignal, QObject
 from PIL import Image
 
 try:
@@ -22,7 +23,7 @@ from .utils.constants import (
 
 
 class AudioFile:
-    def __init__(self, file_path):
+    def __init__(self, file_path, load_cover_lazy=True):
         self.file_path = str(file_path)
         self.file_name = os.path.basename(self.file_path)
         self.file_type = get_file_extension(self.file_path).lstrip('.')
@@ -33,6 +34,10 @@ class AudioFile:
         self.modified = False
         self._original_tags = {}
         self._original_cover = None
+        
+        self._cover_loaded = False
+        self._has_cover_flag = None
+        self._load_cover_lazy = load_cover_lazy
         
         self._init_tags()
         self.load_tags()
@@ -63,6 +68,7 @@ class AudioFile:
             self.duration = audio.info.length
             
             if audio.tags is None:
+                self._has_cover_flag = False
                 return
             
             for field_name, _, id3_tag, _ in TAG_FIELDS:
@@ -71,11 +77,18 @@ class AudioFile:
                     if hasattr(tag_value, 'text') and tag_value.text:
                         self.tags[field_name] = safe_str(tag_value.text[0])
             
-            for tag in audio.tags.values():
-                if isinstance(tag, APIC):
-                    self.cover_data = tag.data
-                    self.cover_mime_type = tag.mime
-                    break
+            if self._load_cover_lazy:
+                self._has_cover_flag = any(isinstance(tag, APIC) for tag in audio.tags.values())
+            else:
+                for tag in audio.tags.values():
+                    if isinstance(tag, APIC):
+                        self.cover_data = tag.data
+                        self.cover_mime_type = tag.mime
+                        self._has_cover_flag = True
+                        self._cover_loaded = True
+                        break
+                else:
+                    self._has_cover_flag = False
         except Exception as e:
             print(f"读取MP3标签失败: {e}")
     
@@ -90,12 +103,61 @@ class AudioFile:
                     if values:
                         self.tags[field_name] = safe_str(values[0])
             
+            if self._load_cover_lazy:
+                self._has_cover_flag = len(audio.pictures) > 0
+            else:
+                if audio.pictures:
+                    pic = audio.pictures[0]
+                    self.cover_data = pic.data
+                    self.cover_mime_type = pic.mime
+                    self._has_cover_flag = True
+                    self._cover_loaded = True
+                else:
+                    self._has_cover_flag = False
+        except Exception as e:
+            print(f"读取FLAC标签失败: {e}")
+    
+    def _load_cover(self):
+        if self._cover_loaded:
+            return
+        
+        if not MUTAGEN_AVAILABLE:
+            self._cover_loaded = True
+            return
+        
+        try:
+            if self.file_type == 'mp3':
+                self._load_mp3_cover()
+            elif self.file_type == 'flac':
+                self._load_flac_cover()
+            
+            self._cover_loaded = True
+            self._original_cover = self.cover_data
+        except Exception as e:
+            print(f"加载封面失败 {self.file_path}: {e}")
+            self._cover_loaded = True
+    
+    def _load_mp3_cover(self):
+        try:
+            audio = MP3(self.file_path, ID3=ID3)
+            if audio.tags:
+                for tag in audio.tags.values():
+                    if isinstance(tag, APIC):
+                        self.cover_data = tag.data
+                        self.cover_mime_type = tag.mime
+                        return
+        except Exception as e:
+            print(f"读取MP3封面失败: {e}")
+    
+    def _load_flac_cover(self):
+        try:
+            audio = FLAC(self.file_path)
             if audio.pictures:
                 pic = audio.pictures[0]
                 self.cover_data = pic.data
                 self.cover_mime_type = pic.mime
         except Exception as e:
-            print(f"读取FLAC标签失败: {e}")
+            print(f"读取FLAC封面失败: {e}")
     
     def save_tags(self):
         if not MUTAGEN_AVAILABLE:
@@ -110,6 +172,12 @@ class AudioFile:
             self._original_tags = self.tags.copy()
             self._original_cover = self.cover_data
             self.modified = False
+            
+            if self.cover_data is not None:
+                self._has_cover_flag = True
+            elif self.modified:
+                self._has_cover_flag = False
+            
             return True
         except Exception as e:
             print(f"保存标签失败 {self.file_path}: {e}")
@@ -128,7 +196,7 @@ class AudioFile:
                 if tag_class:
                     audio.tags[id3_tag] = tag_class(encoding=3, text=value)
             
-            if self.cover_data:
+            if self.cover_data is not None:
                 audio.tags['APIC'] = APIC(
                     encoding=3,
                     mime=self.cover_mime_type or 'image/jpeg',
@@ -136,7 +204,7 @@ class AudioFile:
                     desc='Cover',
                     data=self.cover_data
                 )
-            else:
+            elif self.modified:
                 if 'APIC' in audio.tags:
                     del audio.tags['APIC']
             
@@ -169,14 +237,16 @@ class AudioFile:
                     if flac_tag in audio:
                         del audio[flac_tag]
             
-            audio.clear_pictures()
-            if self.cover_data:
+            if self.cover_data is not None:
+                audio.clear_pictures()
                 pic = Picture()
                 pic.data = self.cover_data
                 pic.mime = self.cover_mime_type or 'image/jpeg'
                 pic.type = 3
                 pic.desc = 'Cover'
                 audio.add_picture(pic)
+            elif self.modified:
+                audio.clear_pictures()
             
             audio.save()
         except Exception as e:
@@ -212,6 +282,8 @@ class AudioFile:
                 
                 self.cover_data = output.getvalue()
                 self.cover_mime_type = 'image/jpeg'
+                self._cover_loaded = True
+                self._has_cover_flag = True
                 self.modified = True
             
             return True
@@ -220,12 +292,24 @@ class AudioFile:
             return False
     
     def clear_cover(self):
-        if self.cover_data:
-            self.cover_data = None
-            self.cover_mime_type = None
-            self.modified = True
+        if self._cover_loaded:
+            if self.cover_data:
+                self.cover_data = None
+                self.cover_mime_type = None
+                self._has_cover_flag = False
+                self.modified = True
+        else:
+            if self._has_cover_flag:
+                self.cover_data = None
+                self.cover_mime_type = None
+                self._cover_loaded = True
+                self._has_cover_flag = False
+                self.modified = True
     
     def get_cover_pixmap(self, max_size=COVER_MAX_DISPLAY_SIZE):
+        if not self._cover_loaded:
+            self._load_cover()
+        
         if not self.cover_data:
             return None
         
@@ -258,17 +342,149 @@ class AudioFile:
         return format_duration(self.duration)
     
     def has_cover(self):
-        return self.cover_data is not None
+        if self._cover_loaded:
+            return self.cover_data is not None
+        else:
+            if self._has_cover_flag is not None:
+                return self._has_cover_flag
+            return False
+    
+    def is_cover_loaded(self):
+        return self._cover_loaded
+    
+    def release_cover(self):
+        if not self.modified:
+            self.cover_data = None
+            self.cover_mime_type = None
+            self._cover_loaded = False
     
     def undo_changes(self):
         self.tags = self._original_tags.copy()
         self.cover_data = self._original_cover
+        self._cover_loaded = self._original_cover is not None
         self.modified = False
+        
+        if self._original_cover is not None:
+            self._has_cover_flag = True
+        else:
+            self._has_cover_flag = False
+
+
+class FileLoaderSignals(QObject):
+    started = pyqtSignal(int)
+    progress = pyqtSignal(int, int, str)
+    finished = pyqtSignal(int, int, list)
+    error = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+
+class FileLoaderThread(QThread):
+    def __init__(self, file_paths, load_cover_lazy=True):
+        super().__init__()
+        self.file_paths = file_paths
+        self.load_cover_lazy = load_cover_lazy
+        self.signals = FileLoaderSignals()
+        self._is_cancelled = False
+        self._loaded_files = []
+    
+    def run(self):
+        total = len(self.file_paths)
+        self.signals.started.emit(total)
+        
+        success_count = 0
+        failed_count = 0
+        self._loaded_files = []
+        
+        for i, file_path in enumerate(self.file_paths):
+            if self._is_cancelled:
+                self.signals.cancelled.emit()
+                return
+            
+            try:
+                self.signals.progress.emit(i + 1, total, os.path.basename(file_path))
+                
+                audio_file = AudioFile(file_path, load_cover_lazy=self.load_cover_lazy)
+                self._loaded_files.append(audio_file)
+                success_count += 1
+                
+                self.msleep(1)
+            except Exception as e:
+                print(f"加载文件失败 {file_path}: {e}")
+                failed_count += 1
+        
+        self.signals.finished.emit(success_count, failed_count, self._loaded_files)
+    
+    def cancel(self):
+        self._is_cancelled = True
+    
+    def get_loaded_files(self):
+        return self._loaded_files
+
+
+class DirectoryScannerSignals(QObject):
+    started = pyqtSignal()
+    scanning = pyqtSignal(str)
+    found = pyqtSignal(int)
+    finished = pyqtSignal(list)
+    error = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+
+class DirectoryScannerThread(QThread):
+    def __init__(self, directory, recursive=True):
+        super().__init__()
+        self.directory = directory
+        self.recursive = recursive
+        self.signals = DirectoryScannerSignals()
+        self._is_cancelled = False
+        self._found_files = []
+    
+    def run(self):
+        self.signals.started.emit()
+        
+        try:
+            self._found_files = []
+            
+            if self.recursive:
+                for root, dirs, files in os.walk(self.directory):
+                    if self._is_cancelled:
+                        self.signals.cancelled.emit()
+                        return
+                    
+                    self.signals.scanning.emit(root)
+                    
+                    for file in files:
+                        if is_supported_audio(file):
+                            full_path = os.path.join(root, file)
+                            self._found_files.append(full_path)
+                            self.signals.found.emit(len(self._found_files))
+            else:
+                self.signals.scanning.emit(self.directory)
+                for entry in os.scandir(self.directory):
+                    if self._is_cancelled:
+                        self.signals.cancelled.emit()
+                        return
+                    
+                    if entry.is_file() and is_supported_audio(entry.name):
+                        self._found_files.append(entry.path)
+                        self.signals.found.emit(len(self._found_files))
+            
+            self.signals.finished.emit(self._found_files)
+        except Exception as e:
+            self.signals.error.emit(str(e))
+    
+    def cancel(self):
+        self._is_cancelled = True
+    
+    def get_found_files(self):
+        return self._found_files
 
 
 class AudioManager:
     def __init__(self):
         self.files = []
+        self._loader_thread = None
+        self._scanner_thread = None
     
     def load_file(self, file_path):
         if not is_supported_audio(file_path):
@@ -294,6 +510,19 @@ class AudioManager:
                 loaded.append(af)
         return loaded
     
+    def add_loaded_files(self, audio_files):
+        new_files = []
+        for new_af in audio_files:
+            exists = False
+            for existing_af in self.files:
+                if existing_af.file_path == new_af.file_path:
+                    exists = True
+                    break
+            if not exists:
+                self.files.append(new_af)
+                new_files.append(new_af)
+        return new_files
+    
     def load_directory(self, dir_path, recursive=True):
         audio_files = scan_directory_for_audio(dir_path, recursive)
         return self.load_files(audio_files)
@@ -310,7 +539,10 @@ class AudioManager:
     
     def remove_file(self, index):
         if 0 <= index < len(self.files):
-            return self.files.pop(index)
+            af = self.files.pop(index)
+            if hasattr(af, 'release_cover'):
+                af.release_cover()
+            return af
         return None
     
     def remove_files(self, indices):
@@ -318,10 +550,16 @@ class AudioManager:
         removed = []
         for i in indices:
             if 0 <= i < len(self.files):
-                removed.append(self.files.pop(i))
+                af = self.files.pop(i)
+                if hasattr(af, 'release_cover'):
+                    af.release_cover()
+                removed.append(af)
         return removed
     
     def clear(self):
+        for af in self.files:
+            if hasattr(af, 'release_cover'):
+                af.release_cover()
         self.files.clear()
     
     def save_file(self, index):
@@ -374,3 +612,9 @@ class AudioManager:
     
     def file_count(self):
         return len(self.files)
+    
+    def release_unused_covers(self, exclude_indices=None):
+        exclude_set = set(exclude_indices) if exclude_indices else set()
+        for i, af in enumerate(self.files):
+            if i not in exclude_set:
+                af.release_cover()
